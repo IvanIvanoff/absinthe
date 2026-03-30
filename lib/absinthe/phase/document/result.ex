@@ -48,33 +48,17 @@ defmodule Absinthe.Phase.Document.Result do
   defp data(%{value: nil}, errors), do: {nil, errors}
 
   defp data(%{value: value, emitter: emitter}, errors) do
-    value =
-      case Type.unwrap(emitter.schema_node.type) do
-        %Type.Scalar{} = schema_node ->
-          try do
-            Type.Scalar.serialize(schema_node, value)
-          rescue
-            _e in [Absinthe.SerializationError, Protocol.UndefinedError] ->
-              raise(
-                Absinthe.SerializationError,
-                """
-                Could not serialize term #{inspect(value)} as type #{schema_node.name}
-
-                When serializing the field:
-                #{emitter.parent_type.name}.#{emitter.schema_node.name} (#{emitter.schema_node.__reference__.location.file}:#{emitter.schema_node.__reference__.location.line})
-                """
-              )
-          end
-
-        %Type.Enum{} = schema_node ->
-          Type.Enum.serialize(schema_node, value)
-      end
-
+    value = serialize_leaf_value(Type.unwrap(emitter.schema_node.type), value, emitter)
     {value, errors}
   end
 
   # Object
   defp data(%{fields: fields}, errors), do: field_data(fields, errors)
+
+  # Raw scalar/enum list — serialize values in bulk
+  defp data(%{values: values, raw_type: raw_type} = node, errors) when not is_nil(raw_type) do
+    raw_list_data(values, raw_type, node.emitter, errors)
+  end
 
   # List
   defp data(%{values: values}, errors), do: list_data(values, errors)
@@ -98,6 +82,10 @@ defmodule Absinthe.Phase.Document.Result do
 
     #{inspect(res)}
     """
+  end
+
+  defp field_data([{:serialized, name, value} | fields], errors, acc) do
+    field_data(fields, errors, [{name, value} | acc])
   end
 
   defp field_data([field | fields], errors, acc) do
@@ -156,4 +144,33 @@ defmodule Absinthe.Phase.Document.Result do
   end
 
   defp format_location(_), do: []
+
+  defp raw_list_data(values, raw_type, emitter, errors) do
+    serialized =
+      Enum.map(values, fn
+        nil -> nil
+        v -> serialize_leaf_value(raw_type, v, emitter)
+      end)
+
+    {serialized, errors}
+  end
+
+  defp serialize_leaf_value(%Type.Scalar{} = schema_node, value, emitter) do
+    Type.Scalar.serialize(schema_node, value)
+  rescue
+    _e in [Absinthe.SerializationError, Protocol.UndefinedError] ->
+      raise(
+        Absinthe.SerializationError,
+        """
+        Could not serialize term #{inspect(value)} as type #{schema_node.name}
+
+        When serializing the field:
+        #{emitter.parent_type.name}.#{emitter.schema_node.name} (#{emitter.schema_node.__reference__.location.file}:#{emitter.schema_node.__reference__.location.line})
+        """
+      )
+  end
+
+  defp serialize_leaf_value(%Type.Enum{} = schema_node, value, _emitter) do
+    Type.Enum.serialize(schema_node, value)
+  end
 end

@@ -7,6 +7,7 @@ defmodule Absinthe.Blueprint.Result.List do
   defstruct [
     :emitter,
     :values,
+    :raw_type,
     errors: [],
     flags: %{},
     extensions: %{}
@@ -14,9 +15,10 @@ defmodule Absinthe.Blueprint.Result.List do
 
   @type t :: %__MODULE__{
           emitter: Blueprint.Document.Field.t(),
-          values: [Blueprint.Execution.node_t()],
+          values: [Blueprint.Execution.node_t()] | [term()],
           errors: [Phase.Error.t()],
           flags: Blueprint.flags_t(),
-          extensions: %{any => any}
+          extensions: %{any => any},
+          raw_type: nil | Absinthe.Type.t()
         }
 end

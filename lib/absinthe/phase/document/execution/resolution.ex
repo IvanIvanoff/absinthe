@@ -84,9 +84,18 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
   This function walks through any existing results. If no results are found at a
   given node, it will call the requisite function to expand and build those results
   """
+  def walk_result({:serialized, _, _} = result, _bp_node, _schema_type, res, _path) do
+    {result, res}
+  end
+
+  def walk_result(%{values: _, raw_type: raw_type} = result, _bp_node, _schema_type, res, _path)
+      when not is_nil(raw_type) do
+    {result, res}
+  end
+
   def walk_result(%{fields: nil} = result, bp_node, _schema_type, res, path) do
     {fields, res} = resolve_fields(bp_node, res, result.root_value, path)
-    {%{result | fields: fields}, res}
+    {%{result | fields: fields, root_value: nil}, res}
   end
 
   def walk_result(%{fields: fields} = result, bp_node, schema_type, res, path) do
@@ -267,6 +276,21 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
 
     full_type = Type.expand(bp_field.schema_node.type, schema)
 
+    # Fast path: scalar/enum with no errors → serialize immediately, skip Result.Leaf
+    with [] <- errors,
+         true <- extensions == %{},
+         leaf_type when not is_nil(leaf_type) <- unwrap_to_scalar_or_enum(full_type),
+         true <- value != nil or not non_null_type?(full_type),
+         {:ok, serialized} <- serialize_leaf(leaf_type, value, bp_field) do
+      field_name = bp_field.alias || bp_field.name
+      {{:serialized, field_name, serialized}, res}
+    else
+      _ ->
+        build_result_full(value, bp_field, full_type, extensions, errors, res, source, path)
+    end
+  end
+
+  defp build_result_full(value, bp_field, full_type, extensions, errors, res, source, path) do
     bp_field = put_in(bp_field.schema_node.type, full_type)
 
     # if there are any errors, the value is always nil
@@ -283,6 +307,34 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
     |> add_errors(Enum.reverse(errors), &put_result_error_value(&1, &2, bp_field, source, path))
     |> walk_result(bp_field, full_type, res, path)
     |> propagate_null_trimming
+  end
+
+  defp unwrap_to_scalar_or_enum(%Type.NonNull{of_type: inner}),
+    do: unwrap_to_scalar_or_enum(inner)
+
+  defp unwrap_to_scalar_or_enum(%Type.Scalar{} = type), do: type
+  defp unwrap_to_scalar_or_enum(%Type.Enum{} = type), do: type
+  defp unwrap_to_scalar_or_enum(_), do: nil
+
+  defp non_null_type?(%Type.NonNull{}), do: true
+  defp non_null_type?(_), do: false
+
+  defp serialize_leaf(_leaf_type, nil, _bp_field), do: {:ok, nil}
+
+  defp serialize_leaf(%Type.Scalar{} = schema_node, value, _bp_field) do
+    try do
+      {:ok, Type.Scalar.serialize(schema_node, value)}
+    rescue
+      _ -> :error
+    end
+  end
+
+  defp serialize_leaf(%Type.Enum{} = schema_node, value, _bp_field) do
+    try do
+      {:ok, Type.Enum.serialize(schema_node, value)}
+    rescue
+      _ -> :error
+    end
   end
 
   defp maybe_add_non_null_error(errors, value, type, path \\ [])
@@ -309,6 +361,14 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
 
   defp maybe_add_non_null_error(errors, _, _, _path) do
     errors
+  end
+
+  defp propagate_null_trimming({{:serialized, _, _} = node, res}) do
+    {node, res}
+  end
+
+  defp propagate_null_trimming({%{raw_type: raw_type} = node, res}) when not is_nil(raw_type) do
+    {node, res}
   end
 
   defp propagate_null_trimming({%{values: values} = node, res}) do
@@ -338,6 +398,10 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
     end
   end
 
+  defp find_bad_child(%{raw_type: raw_type}) when not is_nil(raw_type), do: false
+
+  defp find_bad_child({:serialized, _, _}), do: false
+
   defp find_bad_child(%{fields: fields}) do
     Enum.find(fields, &non_null_violation?/1)
   end
@@ -358,6 +422,8 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
   defp non_null_violation?(_) do
     false
   end
+
+  defp non_null_list_violation?(%{raw_type: raw_type}) when not is_nil(raw_type), do: false
 
   defp non_null_list_violation?(%{values: values}) do
     Enum.find(values, &non_null_list_violation?/1)
@@ -443,12 +509,30 @@ defmodule Absinthe.Phase.Document.Execution.Resolution do
   end
 
   defp to_result(root_value, blueprint, %Type.List{of_type: inner_type}, extensions) do
-    values =
-      root_value
-      |> List.wrap()
-      |> Enum.map(&to_result(&1, blueprint, inner_type, extensions))
+    case unwrap_to_scalar_or_enum(inner_type) do
+      nil ->
+        values =
+          root_value
+          |> List.wrap()
+          |> Enum.map(&to_result(&1, blueprint, inner_type, extensions))
 
-    %Result.List{values: values, emitter: blueprint, extensions: extensions}
+        %Result.List{values: values, emitter: blueprint, extensions: extensions}
+
+      leaf_type ->
+        values = List.wrap(root_value)
+
+        if non_null_type?(inner_type) and Enum.any?(values, &is_nil/1) do
+          values = Enum.map(values, &to_result(&1, blueprint, inner_type, extensions))
+          %Result.List{values: values, emitter: blueprint, extensions: extensions}
+        else
+          %Result.List{
+            values: values,
+            emitter: blueprint,
+            extensions: extensions,
+            raw_type: leaf_type
+          }
+        end
+    end
   end
 
   defp to_result(root_value, blueprint, %Type.Scalar{}, extensions) do
